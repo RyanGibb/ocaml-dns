@@ -55,3 +55,10 @@
   (modules      resolver)
   (package      dns-cli)
   (libraries    dns-cli dns-resolver dns-resolver.mirage lwt.unix tcpip.stack-socket mirage-mtime.unix logs.fmt mirage-crypto-rng.unix))
+
+(executable
+  (name         oserver)
+  (modules      oserver)
+  (libraries    dns dns-server dns-server.zone dns-cli dnssec
+                mirage-crypto-rng.unix mirage-crypto-ec
+                ptime.clock.os))
