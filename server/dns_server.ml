@@ -323,21 +323,31 @@ let lookup trie (name, typ) =
       let nrrm = Name_rr_map.add nsec_name Rr_map.Nsec v nrrm in
       add_rrsig nsec_name (Rr_map.to_int Rr_map.Nsec) nrrm
   in
-  (* Helper: find NSEC record covering a name (for NXDOMAIN proof) *)
-  let find_covering_nsec qname =
-    Dns_trie.fold Rr_map.Nsec trie (fun owner (ttl, nsec) acc ->
-        match acc with
-        | Some _ -> acc
-        | None ->
-          let cmp_owner = Domain_name.compare owner qname in
-          let cmp_next = Domain_name.compare qname nsec.Nsec.next_domain in
-          let wraps = Domain_name.compare nsec.Nsec.next_domain owner <= 0 in
-          if wraps then
-            if cmp_owner < 0 || cmp_next < 0 then Some (owner, ttl, nsec)
-            else None
-          else if cmp_owner < 0 && cmp_next < 0 then Some (owner, ttl, nsec)
-          else None
-      ) None
+  (* Helper: find NSEC record covering a name (owner < qname < next_domain) *)
+  let find_covering_nsec zname qname =
+    match Dns_trie.entries zname trie with
+    | Error _ -> None
+    | Ok (_soa, entries) ->
+      Domain_name.Map.fold (fun owner rrmap acc ->
+          match acc with
+          | Some _ -> acc
+          | None ->
+            match Rr_map.find Rr_map.Nsec rrmap with
+            | None -> acc
+            | Some (ttl, nsec) ->
+              let cmp_owner = Domain_name.compare owner qname in
+              let cmp_next = Domain_name.compare qname nsec.Nsec.next_domain in
+              let wraps = Domain_name.compare nsec.Nsec.next_domain owner <= 0 in
+              if wraps then
+                (if cmp_owner < 0 || cmp_next < 0 then Some (owner, ttl, nsec)
+                 else None)
+              else if cmp_owner < 0 && cmp_next < 0 then Some (owner, ttl, nsec)
+              else None
+        ) entries None
+  in
+  let has_dnssec zname =
+    match Dns_trie.lookup zname Rr_map.Rrsig trie with
+    | Ok _ -> true | Error _ -> false
   in
   let r = match typ with
     | `Any -> Dns_trie.lookup_any name trie
@@ -380,21 +390,34 @@ let lookup trie (name, typ) =
         Some (find_glue trie ns))
   | Error (`EmptyNonTerminal (zname, soa)) ->
     let authority = Name_rr_map.singleton zname Soa soa in
-    (* Add SOA RRSIG *)
     let authority = add_rrsig zname (Rr_map.to_int Rr_map.Soa) authority in
-    (* Add NSEC at the queried name (proves type doesn't exist) *)
-    let authority = add_nsec name authority in
+    let authority =
+      if has_dnssec zname then add_nsec name authority else authority
+    in
     Ok (authoritative, (Name_rr_map.empty, authority), None)
   | Error (`NotFound (zname, soa)) ->
     let authority = Name_rr_map.singleton zname Soa soa in
-    (* Add SOA RRSIG *)
     let authority = add_rrsig zname (Rr_map.to_int Rr_map.Soa) authority in
-    (* Add covering NSEC + its RRSIG *)
-    let authority = match find_covering_nsec name with
-      | None -> authority
-      | Some (nsec_owner, nsec_ttl, nsec) ->
-        let au = Name_rr_map.add nsec_owner Rr_map.Nsec (nsec_ttl, nsec) authority in
-        add_rrsig nsec_owner (Rr_map.to_int Rr_map.Nsec) au
+    let authority =
+      if not (has_dnssec zname) then authority
+      else
+        (* NSEC covering QNAME *)
+        let authority = match find_covering_nsec zname name with
+          | None -> authority
+          | Some (nsec_owner, nsec_ttl, nsec) ->
+            let au = Name_rr_map.add nsec_owner Rr_map.Nsec (nsec_ttl, nsec) authority in
+            add_rrsig nsec_owner (Rr_map.to_int Rr_map.Nsec) au
+        in
+        (* Wildcard non-existence proof (RFC 4035 §3.1.3.2) *)
+        let wc = Domain_name.prepend_label_exn zname "*" in
+        match find_covering_nsec zname wc with
+        | None -> authority
+        | Some (wc_owner, wc_ttl, wc_nsec) ->
+          match Name_rr_map.find wc_owner Rr_map.Nsec authority with
+          | Some _ -> authority (* same NSEC already covers both *)
+          | None ->
+            let au = Name_rr_map.add wc_owner Rr_map.Nsec (wc_ttl, wc_nsec) authority in
+            add_rrsig wc_owner (Rr_map.to_int Rr_map.Nsec) au
     in
     Error (Rcode.NXDomain, Some (Name_rr_map.empty, authority))
   | Error `NotAuthoritative -> Error (Rcode.NotAuth, None)

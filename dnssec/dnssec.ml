@@ -190,7 +190,10 @@ let sign_rrsets
               else zsk, None
             in
             match sign ?flags key ~signer_name ~inception ~expiration name k v with
-            | Error _ -> acc
+            | Error (`Msg msg) ->
+              Log.warn (fun m -> m "signing %a %d failed: %s"
+                           Domain_name.pp name (Rr_map.to_int k) msg);
+              acc
             | Ok rrsig ->
               let existing =
                 match Domain_name.Map.find name acc with

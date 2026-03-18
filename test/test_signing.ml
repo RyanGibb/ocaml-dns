@@ -922,10 +922,46 @@ let test_server_axfr_includes_dnssec () =
     in
     Alcotest.(check bool) "AXFR includes NSEC" true has_nsec
 
+let test_server_nxdomain_wildcard_nsec () =
+  let trie = make_signed_trie () in
+  let server = make_server trie in
+  let name = dn "nonexistent.example.com" in
+  match Dns_server.handle_question server (name, `K (Rr_map.K Rr_map.A)) with
+  | Ok _ -> Alcotest.fail "expected NXDOMAIN"
+  | Error (rcode, answer_opt) ->
+    Alcotest.(check bool) "NXDOMAIN" true (rcode = Rcode.NXDomain);
+    match answer_opt with
+    | None -> Alcotest.fail "expected authority section"
+    | Some (_answer, authority) ->
+      (* Count distinct NSEC owner names in authority *)
+      let nsec_owners = Domain_name.Map.fold (fun name rrmap acc ->
+          if Rr_map.mem Nsec rrmap then Domain_name.Set.add name acc else acc
+        ) authority Domain_name.Set.empty
+      in
+      (* RFC 4035 §3.1.3.2: need NSEC covering QNAME + NSEC for wildcard *)
+      Alcotest.(check bool) "at least one NSEC for denial" true
+        (Domain_name.Set.cardinal nsec_owners >= 1);
+      (* Check that wildcard is covered: find NSEC whose range includes *.example.com *)
+      let wc = dn "*.example.com" in
+      let wildcard_covered = Domain_name.Map.exists (fun _owner rrmap ->
+          match Rr_map.find Rr_map.Nsec rrmap with
+          | None -> false
+          | Some (_ttl, nsec) ->
+            let owner_raw = _owner in
+            let cmp_owner = Domain_name.compare owner_raw wc in
+            let cmp_next = Domain_name.compare wc nsec.Nsec.next_domain in
+            let wraps = Domain_name.compare nsec.Nsec.next_domain owner_raw <= 0 in
+            if wraps then cmp_owner < 0 || cmp_next < 0
+            else cmp_owner < 0 && cmp_next < 0
+        ) authority
+      in
+      Alcotest.(check bool) "wildcard non-existence covered by NSEC" true wildcard_covered
+
 let server_dnssec_tests = [
   "answer includes RRSIG", `Quick, test_server_answer_includes_rrsig;
   "DNSKEY query includes RRSIG", `Quick, test_server_dnskey_includes_rrsig;
   "NXDOMAIN includes NSEC", `Quick, test_server_nxdomain_includes_nsec;
+  "NXDOMAIN includes wildcard NSEC", `Quick, test_server_nxdomain_wildcard_nsec;
   "NODATA includes NSEC", `Quick, test_server_nodata_includes_nsec;
   "AXFR includes DNSSEC records", `Quick, test_server_axfr_includes_dnssec;
 ]
