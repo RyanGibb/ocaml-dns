@@ -318,6 +318,10 @@ let sign_zone
         ) m2 m1)
     ) zone_with_nsec rrsig_records
 
+let make_signer ~zsk ~ksk ~inception ~expiration =
+  fun zone_name soa entries ->
+    sign_zone zsk ksk ~inception ~expiration zone_name soa entries
+
 (* used by DS, RFC 4034 section 5.1.4 *)
 let digest algorithm owner dnskey =
   let digest : type a. a Digestif.hash -> (string, _) result = fun h ->

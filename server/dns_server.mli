@@ -42,6 +42,12 @@ module Authentication : sig
   (** Opaque type for storing authentication keys. *)
 end
 
+type sign_fn =
+  [ `raw ] Domain_name.t -> Soa.t ->
+  Rr_map.t Domain_name.Map.t -> Rr_map.t Domain_name.Map.t
+(** A signing function that takes a zone name, SOA, and unsigned zone entries,
+    and returns signed zone entries (with DNSKEY, NSEC, and RRSIG records). *)
+
 type t = private {
   data : Dns_trie.t ;
   auth : Authentication.t ;
@@ -49,19 +55,22 @@ type t = private {
   rng : int -> string ;
   tsig_verify : Tsig_op.verify ;
   tsig_sign : Tsig_op.sign ;
+  sign : sign_fn option ;
 }
 (** The state of a DNS server. *)
 
 val create : ?unauthenticated_zone_transfer:bool ->
   ?tsig_verify:Tsig_op.verify ->
   ?tsig_sign:Tsig_op.sign ->
+  ?sign:sign_fn ->
   ?auth:Authentication.t ->
   Dns_trie.t ->
   (int -> string) ->
   t
-(** [create ~unauthenticated_zone_transfer ~tsig_verify ~tsig_sign ~auth data rng]
-    constructs a [t]. See {!Primary.create} and {!Secondary.create} for the
-    logic running a primary or secondary server. *)
+(** [create ~unauthenticated_zone_transfer ~tsig_verify ~tsig_sign ~sign ~auth data rng]
+    constructs a [t]. If [sign] is provided, dynamic updates will trigger
+    re-signing of modified zones. See {!Primary.create} and {!Secondary.create}
+    for the logic running a primary or secondary server. *)
 
 val with_data : t -> Dns_trie.t -> t
 (** [with_data t data] is [t'] where the [data] field is updated with the
@@ -148,9 +157,10 @@ module Primary : sig
   val create : ?trie_cache_entries:int -> ?keys:('a Domain_name.t * Dnskey.t) list ->
     ?unauthenticated_zone_transfer:bool ->
     ?tsig_verify:Tsig_op.verify -> ?tsig_sign:Tsig_op.sign ->
+    ?sign:sign_fn ->
     rng:(int -> string) -> Dns_trie.t -> s
   (** [create ~trie_cache_entries ~keys ~unauthenticated_zone_transfer
-      ~tsig_verify ~tsig_sign ~rng data] creates a primary server. If
+      ~tsig_verify ~tsig_sign ~sign ~rng data] creates a primary server. If
       [unauthenticated_zone_transfer] is provided and [true] (defaults to
       [false]), anyone can transfer the zones. [trie_cache_entries] is the
       backlog to keep in memory for incremental zone transfers (IXFR, default is 5). This

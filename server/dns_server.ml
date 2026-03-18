@@ -206,6 +206,10 @@ let dns_rcode_stats name =
 let tx_metrics = dns_rcode_stats "tx"
 let rx_metrics = dns_rcode_stats "rx"
 
+type sign_fn =
+  [ `raw ] Domain_name.t -> Soa.t ->
+  Rr_map.t Domain_name.Map.t -> Rr_map.t Domain_name.Map.t
+
 type t = {
   data : Dns_trie.t ;
   auth : Authentication.t ;
@@ -213,6 +217,7 @@ type t = {
   rng : int -> string ;
   tsig_verify : Tsig_op.verify ;
   tsig_sign : Tsig_op.sign ;
+  sign : sign_fn option ;
 }
 
 let with_data t data = { t with data }
@@ -273,8 +278,8 @@ let text name data =
     Ok (Buffer.contents buf)
 
 let create ?(unauthenticated_zone_transfer = false) ?(tsig_verify = Tsig_op.no_verify) ?(tsig_sign = Tsig_op.no_sign)
-    ?(auth = Dns_trie.empty) data rng =
-  { data ; auth ; unauthenticated_zone_transfer ; rng ; tsig_verify ; tsig_sign }
+    ?sign ?(auth = Dns_trie.empty) data rng =
+  { data ; auth ; unauthenticated_zone_transfer ; rng ; tsig_verify ; tsig_sign ; sign }
 
 let find_glue trie names =
   Domain_name.Host_set.fold (fun name map ->
@@ -849,13 +854,43 @@ let update_data trie zone (prereq, update) =
                trie', zones)
           zones (trie', []))
 
+let resign_zones sign_fn trie zones =
+  List.fold_left (fun trie (zone_name, soa) ->
+      match Dns_trie.entries zone_name trie with
+      | Error _ -> trie
+      | Ok (_soa, entries) ->
+        (* Strip DNSSEC records that will be regenerated *)
+        let stripped = Domain_name.Map.map (fun rrmap ->
+            Rr_map.(remove Rrsig (remove Nsec (remove Dnskey rrmap)))
+          ) entries
+        in
+        (* Re-add SOA at apex (entries strips it out) so sign_fn can sign it *)
+        let stripped_with_soa =
+          let apex_rrmap = match Domain_name.Map.find zone_name stripped with
+            | None -> Rr_map.empty
+            | Some m -> m
+          in
+          Domain_name.Map.add zone_name
+            (Rr_map.add Rr_map.Soa soa apex_rrmap) stripped
+        in
+        let signed = sign_fn zone_name soa stripped_with_soa in
+        let trie' = Dns_trie.remove_zone zone_name trie in
+        Dns_trie.insert_map signed trie'
+    ) trie zones
+
 let handle_update t _proto key (zone, _) u =
   if Authentication.access `Update ?key ~zone then begin
     Log.debug (fun m -> m "update key %a authorised for update %a"
                   Fmt.(option ~none:(any "none") Domain_name.pp) key
                   Packet.Update.pp u);
     match Domain_name.host zone with
-    | Ok z -> update_data t.data z u
+    | Ok z ->
+      let* (trie, zones) = update_data t.data z u in
+      let trie = match t.sign with
+        | None -> trie
+        | Some sign_fn -> resign_zones sign_fn trie zones
+      in
+      Ok (trie, zones)
     | Error _ ->
       Log.warn (fun m -> m "update on a zone not a hostname %a"
                    Domain_name.pp zone);
@@ -1036,9 +1071,9 @@ module Primary = struct
     in
     (t', m, l', n''), outs
 
-  let create ?(trie_cache_entries = 5) ?(keys = []) ?unauthenticated_zone_transfer ?tsig_verify ?tsig_sign ~rng data =
+  let create ?(trie_cache_entries = 5) ?(keys = []) ?unauthenticated_zone_transfer ?tsig_verify ?tsig_sign ?sign ~rng data =
     let auth = Authentication.of_keys keys in
-    let t = create ?unauthenticated_zone_transfer ?tsig_verify ?tsig_sign ~auth data rng in
+    let t = create ?unauthenticated_zone_transfer ?tsig_verify ?tsig_sign ?sign ~auth data rng in
     let hm_empty = Domain_name.Host_map.empty in
     let notifications =
       let f name soa ns =

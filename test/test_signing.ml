@@ -930,6 +930,130 @@ let server_dnssec_tests = [
   "AXFR includes DNSSEC records", `Quick, test_server_axfr_includes_dnssec;
 ]
 
+(* === Phase 6: Re-signing on dynamic update tests === *)
+
+let update_key = Some (dn "mykey._update.example.com")
+
+let test_update_re_signs_zone () =
+  let zsk = gen_ed25519 () in
+  let ksk = gen_ed25519 () in
+  let (soa, zone_entries) = make_zone () in
+  let signed = Dnssec.sign_zone zsk ksk
+      ~inception ~expiration example_zone soa zone_entries
+  in
+  let trie = Dns_trie.insert_map signed Dns_trie.empty in
+  let sign = Dnssec.make_signer ~zsk ~ksk ~inception ~expiration in
+  let server = Dns_server.create ~sign trie Mirage_crypto_rng.generate in
+  (* Apply update: add a new A record for new.example.com *)
+  let new_name = Domain_name.host_exn (dn "new.example.com") in
+  let update =
+    (Domain_name.Map.empty,
+     Domain_name.Map.singleton (Domain_name.raw new_name)
+       [ Packet.Update.Add Rr_map.(B (A,
+           (300l, Ipaddr.V4.Set.singleton (Ipaddr.V4.of_string_exn "192.0.2.99")))) ])
+  in
+  match Dns_server.handle_update server `Tcp update_key
+          (example_zone, `K (Rr_map.K Rr_map.Soa)) update with
+  | Error rcode -> Alcotest.failf "update failed: %a" Rcode.pp rcode
+  | Ok (new_trie, _zones) ->
+    (* The new record should exist *)
+    (match Dns_trie.lookup (Domain_name.raw new_name) Rr_map.A new_trie with
+     | Error _ -> Alcotest.fail "new A record not found after update"
+     | Ok _ -> ());
+    (* The new record should have RRSIG *)
+    (match Dns_trie.lookup (Domain_name.raw new_name) Rr_map.Rrsig new_trie with
+     | Error _ -> Alcotest.fail "no RRSIG for new record after update"
+     | Ok (_ttl, rrsigs) ->
+       let a_rrsigs = Rr_map.Rrsig_set.filter
+           (fun rr -> rr.Rrsig.type_covered = Rr_map.to_int Rr_map.A) rrsigs
+       in
+       Alcotest.(check bool) "RRSIG covering new A" true
+         (not (Rr_map.Rrsig_set.is_empty a_rrsigs)));
+    (* The new record should have NSEC *)
+    (match Dns_trie.lookup (Domain_name.raw new_name) Rr_map.Nsec new_trie with
+     | Error _ -> Alcotest.fail "no NSEC for new record after update"
+     | Ok _ -> ());
+    (* Existing records should still have RRSIG *)
+    let www = dn "www.example.com" in
+    (match Dns_trie.lookup www Rr_map.Rrsig new_trie with
+     | Error _ -> Alcotest.fail "www.example.com lost RRSIG after update"
+     | Ok _ -> ())
+
+let test_update_soa_rrsig_refreshed () =
+  let zsk = gen_ed25519 () in
+  let ksk = gen_ed25519 () in
+  let (soa, zone_entries) = make_zone () in
+  let signed = Dnssec.sign_zone zsk ksk
+      ~inception ~expiration example_zone soa zone_entries
+  in
+  let trie = Dns_trie.insert_map signed Dns_trie.empty in
+  let sign = Dnssec.make_signer ~zsk ~ksk ~inception ~expiration in
+  let server = Dns_server.create ~sign trie Mirage_crypto_rng.generate in
+  (* Apply update: add a TXT record *)
+  let update =
+    (Domain_name.Map.empty,
+     Domain_name.Map.singleton example_zone
+       [ Packet.Update.Add Rr_map.(B (Txt,
+           (300l, Txt_set.singleton "test=1"))) ])
+  in
+  match Dns_server.handle_update server `Tcp update_key
+          (example_zone, `K (Rr_map.K Rr_map.Soa)) update with
+  | Error rcode -> Alcotest.failf "update failed: %a" Rcode.pp rcode
+  | Ok (new_trie, _zones) ->
+    (* SOA should have RRSIG *)
+    (match Dns_trie.lookup example_zone Rr_map.Rrsig new_trie with
+     | Error _ -> Alcotest.fail "no RRSIG at apex after update"
+     | Ok (_ttl, rrsigs) ->
+       let soa_rrsigs = Rr_map.Rrsig_set.filter
+           (fun rr -> rr.Rrsig.type_covered = Rr_map.to_int Rr_map.Soa) rrsigs
+       in
+       Alcotest.(check bool) "SOA RRSIG exists after update" true
+         (not (Rr_map.Rrsig_set.is_empty soa_rrsigs)));
+    (* DNSKEY should still have RRSIG *)
+    (match Dns_trie.lookup example_zone Rr_map.Rrsig new_trie with
+     | Error _ -> Alcotest.fail "no RRSIG at apex"
+     | Ok (_ttl, rrsigs) ->
+       let dk_rrsigs = Rr_map.Rrsig_set.filter
+           (fun rr -> rr.Rrsig.type_covered = Rr_map.to_int Rr_map.Dnskey) rrsigs
+       in
+       Alcotest.(check bool) "DNSKEY RRSIG after update" true
+         (not (Rr_map.Rrsig_set.is_empty dk_rrsigs)))
+
+let test_update_without_sign_no_rrsig () =
+  let zsk = gen_ed25519 () in
+  let ksk = gen_ed25519 () in
+  let (soa, zone_entries) = make_zone () in
+  let signed = Dnssec.sign_zone zsk ksk
+      ~inception ~expiration example_zone soa zone_entries
+  in
+  let trie = Dns_trie.insert_map signed Dns_trie.empty in
+  (* Create server WITHOUT sign callback *)
+  let server = Dns_server.create trie Mirage_crypto_rng.generate in
+  let new_name = Domain_name.host_exn (dn "new2.example.com") in
+  let update =
+    (Domain_name.Map.empty,
+     Domain_name.Map.singleton (Domain_name.raw new_name)
+       [ Packet.Update.Add Rr_map.(B (A,
+           (300l, Ipaddr.V4.Set.singleton (Ipaddr.V4.of_string_exn "192.0.2.88")))) ])
+  in
+  match Dns_server.handle_update server `Tcp update_key
+          (example_zone, `K (Rr_map.K Rr_map.Soa)) update with
+  | Error rcode -> Alcotest.failf "update failed: %a" Rcode.pp rcode
+  | Ok (new_trie, _zones) ->
+    (* New record exists but has no RRSIG (no sign callback) *)
+    (match Dns_trie.lookup (Domain_name.raw new_name) Rr_map.A new_trie with
+     | Error _ -> Alcotest.fail "new A record not found"
+     | Ok _ -> ());
+    (match Dns_trie.lookup (Domain_name.raw new_name) Rr_map.Rrsig new_trie with
+     | Error _ -> () (* expected: no RRSIG *)
+     | Ok _ -> Alcotest.fail "unexpected RRSIG without sign callback")
+
+let resign_tests = [
+  "update re-signs zone", `Quick, test_update_re_signs_zone;
+  "update refreshes SOA RRSIG", `Quick, test_update_soa_rrsig_refreshed;
+  "update without sign has no RRSIG", `Quick, test_update_without_sign_no_rrsig;
+]
+
 let () =
   Mirage_crypto_rng_unix.use_default ();
   Printexc.record_backtrace true;
@@ -942,4 +1066,5 @@ let () =
     "sign_zone", sign_zone_tests;
     "DNSKEY roundtrip", dnskey_roundtrip_tests;
     "server DNSSEC", server_dnssec_tests;
+    "re-sign on update", resign_tests;
   ]
