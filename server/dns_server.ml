@@ -299,6 +299,41 @@ let err_flags = function
 
 let lookup trie (name, typ) =
   (* TODO: should randomize answers + ad? *)
+  (* Helper: add RRSIG records covering a given type to Name_rr_map *)
+  let add_rrsig rrsig_name type_covered nrrm =
+    match Dns_trie.lookup rrsig_name Rr_map.Rrsig trie with
+    | Error _ -> nrrm
+    | Ok (ttl, rrsigs) ->
+      let matching = Rr_map.Rrsig_set.filter
+          (fun rr -> rr.Rrsig.type_covered = type_covered) rrsigs
+      in
+      if Rr_map.Rrsig_set.is_empty matching then nrrm
+      else Name_rr_map.add rrsig_name Rr_map.Rrsig (ttl, matching) nrrm
+  in
+  (* Helper: add NSEC record at name + its RRSIG *)
+  let add_nsec nsec_name nrrm =
+    match Dns_trie.lookup nsec_name Rr_map.Nsec trie with
+    | Error _ -> nrrm
+    | Ok v ->
+      let nrrm = Name_rr_map.add nsec_name Rr_map.Nsec v nrrm in
+      add_rrsig nsec_name (Rr_map.to_int Rr_map.Nsec) nrrm
+  in
+  (* Helper: find NSEC record covering a name (for NXDOMAIN proof) *)
+  let find_covering_nsec qname =
+    Dns_trie.fold Rr_map.Nsec trie (fun owner (ttl, nsec) acc ->
+        match acc with
+        | Some _ -> acc
+        | None ->
+          let cmp_owner = Domain_name.compare owner qname in
+          let cmp_next = Domain_name.compare qname nsec.Nsec.next_domain in
+          let wraps = Domain_name.compare nsec.Nsec.next_domain owner <= 0 in
+          if wraps then
+            if cmp_owner < 0 || cmp_next < 0 then Some (owner, ttl, nsec)
+            else None
+          else if cmp_owner < 0 && cmp_next < 0 then Some (owner, ttl, nsec)
+          else None
+      ) None
+  in
   let r = match typ with
     | `Any -> Dns_trie.lookup_any name trie
     | `K (Rr_map.K k) -> match Dns_trie.lookup_with_cname name k trie with
@@ -308,6 +343,11 @@ let lookup trie (name, typ) =
   match r with
   | Ok (an, (au, ttl, ns)) ->
     let answer = Domain_name.Map.singleton name an in
+    (* Add RRSIG for each record type in the answer *)
+    let answer = Rr_map.fold (fun (Rr_map.B (k, _)) acc ->
+        add_rrsig name (Rr_map.to_int k) acc
+      ) an answer
+    in
     let authority =
       Name_rr_map.remove_sub (Name_rr_map.singleton au Ns (ttl, ns)) answer
     in
@@ -324,13 +364,33 @@ let lookup trie (name, typ) =
     Ok (authoritative, (answer, authority), Some additional)
   | Error (`Delegation (name, (ttl, ns))) ->
     let authority = Name_rr_map.singleton name Ns (ttl, ns) in
+    (* Add DS + DS RRSIG at delegation point *)
+    let authority = match Dns_trie.lookup name Rr_map.Ds trie with
+      | Error _ -> authority
+      | Ok v ->
+        let au = Name_rr_map.add name Rr_map.Ds v authority in
+        add_rrsig name (Rr_map.to_int Rr_map.Ds) au
+    in
     Ok (Packet.Flags.empty, (Name_rr_map.empty, authority),
         Some (find_glue trie ns))
   | Error (`EmptyNonTerminal (zname, soa)) ->
     let authority = Name_rr_map.singleton zname Soa soa in
+    (* Add SOA RRSIG *)
+    let authority = add_rrsig zname (Rr_map.to_int Rr_map.Soa) authority in
+    (* Add NSEC at the queried name (proves type doesn't exist) *)
+    let authority = add_nsec name authority in
     Ok (authoritative, (Name_rr_map.empty, authority), None)
   | Error (`NotFound (zname, soa)) ->
     let authority = Name_rr_map.singleton zname Soa soa in
+    (* Add SOA RRSIG *)
+    let authority = add_rrsig zname (Rr_map.to_int Rr_map.Soa) authority in
+    (* Add covering NSEC + its RRSIG *)
+    let authority = match find_covering_nsec name with
+      | None -> authority
+      | Some (nsec_owner, nsec_ttl, nsec) ->
+        let au = Name_rr_map.add nsec_owner Rr_map.Nsec (nsec_ttl, nsec) authority in
+        add_rrsig nsec_owner (Rr_map.to_int Rr_map.Nsec) au
+    in
     Error (Rcode.NXDomain, Some (Name_rr_map.empty, authority))
   | Error `NotAuthoritative -> Error (Rcode.NotAuth, None)
 

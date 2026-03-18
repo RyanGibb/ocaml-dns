@@ -51,3 +51,9 @@
  (package dns-server)
  (libraries dns-server dns-server.zone logs.fmt alcotest)
  (modules test_rfc9460))
+
+(test
+ (name test_signing)
+ (package dnssec)
+ (libraries dns dns-server dnssec mirage-crypto-pk mirage-crypto-ec mirage-crypto-rng.unix logs.fmt alcotest)
+ (modules test_signing))

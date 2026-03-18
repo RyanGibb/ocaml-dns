@@ -69,6 +69,255 @@ let pp_pub ppf = function
   | `ED25519 _ -> Fmt.string ppf "ED25519"
   | `RSA k -> Fmt.pf ppf "RSA %d bits" (Mirage_crypto_pk.Rsa.pub_bits k)
 
+type priv = [
+  | `P256 of Mirage_crypto_ec.P256.Dsa.priv * Mirage_crypto_ec.P256.Dsa.pub
+  | `P384 of Mirage_crypto_ec.P384.Dsa.priv * Mirage_crypto_ec.P384.Dsa.pub
+  | `ED25519 of Mirage_crypto_ec.Ed25519.priv * Mirage_crypto_ec.Ed25519.pub
+  | `RSA of Mirage_crypto_pk.Rsa.priv * Mirage_crypto_pk.Rsa.pub
+]
+
+let priv_to_pub : priv -> pub = function
+  | `P256 (_, pub) -> `P256 pub
+  | `P384 (_, pub) -> `P384 pub
+  | `ED25519 (_, pub) -> `ED25519 pub
+  | `RSA (_, pub) -> `RSA pub
+
+let priv_dnskey_params : priv -> Dnskey.algorithm * string = function
+  | `ED25519 (_, pub) ->
+    (Dnskey.ED25519, Mirage_crypto_ec.Ed25519.pub_to_octets pub)
+  | `P256 (_, pub) ->
+    let octets = Mirage_crypto_ec.P256.Dsa.pub_to_octets pub in
+    (* DNSKEY format: uncompressed point without the 0x04 prefix *)
+    (Dnskey.P256_SHA256, String.sub octets 1 (String.length octets - 1))
+  | `P384 (_, pub) ->
+    let octets = Mirage_crypto_ec.P384.Dsa.pub_to_octets pub in
+    (Dnskey.P384_SHA384, String.sub octets 1 (String.length octets - 1))
+  | `RSA (priv, _) ->
+    let pub = Mirage_crypto_pk.Rsa.pub_of_priv priv in
+    (* RFC 3110 format: 1-byte exponent length, exponent, modulus *)
+    let e = Mirage_crypto_pk.Z_extra.to_octets_be pub.Mirage_crypto_pk.Rsa.e in
+    let n = Mirage_crypto_pk.Z_extra.to_octets_be pub.Mirage_crypto_pk.Rsa.n in
+    let e_len = String.length e in
+    let key =
+      if e_len < 256 then
+        String.concat "" [ String.make 1 (Char.chr e_len); e; n ]
+      else
+        (* long exponent form: 0x00 followed by 2-byte length *)
+        let buf = Bytes.create 3 in
+        Bytes.set buf 0 '\000';
+        Bytes.set_uint16_be buf 1 e_len;
+        String.concat "" [ Bytes.unsafe_to_string buf; e; n ]
+    in
+    (Dnskey.RSA_SHA256, key)
+
+let priv_to_dnskey ?(flags = Dnskey.F.singleton `Zone) priv =
+  let algorithm, key = priv_dnskey_params priv in
+  Dnskey.{ flags; algorithm; key }
+
+let sign : type a.
+  ?flags:Dnskey.F.t ->
+  priv ->
+  signer_name:[`raw] Domain_name.t ->
+  inception:Ptime.t ->
+  expiration:Ptime.t ->
+  [`raw] Domain_name.t ->
+  a Rr_map.key ->
+  a ->
+  (Rrsig.t, [> `Msg of string ]) result =
+  fun ?flags priv ~signer_name ~inception ~expiration name typ value ->
+  let dnskey = priv_to_dnskey ?flags priv in
+  let key_tag = Dnskey.key_tag dnskey in
+  let algorithm = dnskey.Dnskey.algorithm in
+  let type_covered = Rr_map.to_int typ in
+  let label_count = Domain_name.count_labels name in
+  let original_ttl = Rr_map.ttl typ value in
+  let rrsig = Rrsig.{
+      type_covered;
+      algorithm;
+      label_count;
+      original_ttl;
+      signature_expiration = expiration;
+      signature_inception = inception;
+      key_tag;
+      signer_name;
+      signature = "";
+    }
+  in
+  let* (_used_name, data) = Rr_map.prep_for_sig name rrsig typ value in
+  let signature = match priv with
+    | `ED25519 (key, _) ->
+      Mirage_crypto_ec.Ed25519.sign ~key data
+    | `P256 (key, _) ->
+      let digest = Digestif.SHA256.(digest_string data |> to_raw_string) in
+      let r, s = Mirage_crypto_ec.P256.Dsa.sign ~key digest in
+      r ^ s
+    | `P384 (key, _) ->
+      let digest = Digestif.SHA384.(digest_string data |> to_raw_string) in
+      let r, s = Mirage_crypto_ec.P384.Dsa.sign ~key digest in
+      r ^ s
+    | `RSA (key, _) ->
+      let hash = match algorithm with
+        | Dnskey.RSA_SHA512 -> `SHA512
+        | _ -> `SHA256
+      in
+      Mirage_crypto_pk.Rsa.PKCS1.sign ~hash ~key (`Message data)
+  in
+  Ok { rrsig with signature }
+
+let sign_rrsets
+    (zsk : priv)
+    ?(ksk : priv option)
+    ~signer_name
+    ~inception
+    ~expiration
+    ((_soa, zone_entries) : Soa.t * Rr_map.t Domain_name.Map.t)
+  : Rr_map.t Domain_name.Map.t =
+  let apex = signer_name in
+  Domain_name.Map.fold (fun name rrmap acc ->
+      let is_apex = Domain_name.equal name apex in
+      let is_delegation = (not is_apex) && Rr_map.mem Ns rrmap in
+      Rr_map.fold (fun (Rr_map.B (k, v)) acc ->
+          (* Never sign RRSIG records *)
+          if Rr_map.to_int k = Rr_map.to_int Rr_map.Rrsig then acc
+          (* At delegation points, only sign DS (not NS or glue) *)
+          else if is_delegation && Rr_map.to_int k <> Rr_map.to_int Rr_map.Ds then acc
+          else
+            let key, flags =
+              if Rr_map.to_int k = Rr_map.to_int Rr_map.Dnskey then
+                (match ksk with
+                 | Some ksk -> ksk, Some Dnskey.F.(add `Secure_entry_point (singleton `Zone))
+                 | None -> zsk, None)
+              else zsk, None
+            in
+            match sign ?flags key ~signer_name ~inception ~expiration name k v with
+            | Error _ -> acc
+            | Ok rrsig ->
+              let existing =
+                match Domain_name.Map.find name acc with
+                | None -> Rr_map.empty
+                | Some m -> m
+              in
+              let rrsigs = match Rr_map.find Rr_map.Rrsig existing with
+                | None -> (Rr_map.ttl k v, Rr_map.Rrsig_set.singleton rrsig)
+                | Some (ttl, set) -> (ttl, Rr_map.Rrsig_set.add rrsig set)
+              in
+              Domain_name.Map.add name
+                (Rr_map.add Rr_map.Rrsig rrsigs existing) acc
+        ) rrmap acc
+    ) zone_entries Domain_name.Map.empty
+
+let generate_nsec_chain
+    (apex : [`raw] Domain_name.t)
+    (zone_entries : Rr_map.t Domain_name.Map.t)
+  : Rr_map.t Domain_name.Map.t =
+  (* Collect all names and their type sets *)
+  let names_types = Domain_name.Map.fold (fun name rrmap acc ->
+      let types = Rr_map.fold (fun (Rr_map.B (k, _)) acc ->
+          Bit_map.add (Rr_map.to_int k) acc
+        ) rrmap Bit_map.empty
+      in
+      (* Add RRSIG and NSEC to the bitmap (they will be present after signing) *)
+      let types = Bit_map.add (Rr_map.to_int Rr_map.Rrsig)
+          (Bit_map.add (Rr_map.to_int Rr_map.Nsec) types)
+      in
+      Domain_name.Map.add name types acc
+    ) zone_entries Domain_name.Map.empty
+  in
+  (* Add empty non-terminals: for each name, ensure all ancestor labels
+     up to the zone apex exist *)
+  let names_types = Domain_name.Map.fold (fun name _types acc ->
+      let rec add_parents n acc =
+        if Domain_name.equal n apex then acc
+        else
+          match Domain_name.drop_label n with
+          | Error _ -> acc
+          | Ok parent ->
+            if Domain_name.equal parent apex then acc
+            else if Domain_name.Map.mem parent acc then
+              add_parents parent acc
+            else
+              let ent_types = Bit_map.of_list [
+                  Rr_map.to_int Rr_map.Rrsig;
+                  Rr_map.to_int Rr_map.Nsec;
+                ]
+              in
+              add_parents parent (Domain_name.Map.add parent ent_types acc)
+      in
+      add_parents name acc
+    ) names_types names_types
+  in
+  (* Sort names in canonical DNS order *)
+  let sorted_names = List.map fst (Domain_name.Map.bindings names_types) in
+  (* Build the NSEC chain *)
+  match sorted_names with
+  | [] -> Domain_name.Map.empty
+  | _ ->
+    let arr = Array.of_list sorted_names in
+    let n = Array.length arr in
+    let nsec_ttl = match Domain_name.Map.find apex zone_entries with
+      | None -> 3600l
+      | Some rrmap ->
+        match Rr_map.find Rr_map.Soa rrmap with
+        | Some soa -> soa.Soa.minimum
+        | None -> 3600l
+    in
+    Array.fold_left (fun (acc, i) name ->
+        let next = if i = n - 1 then arr.(0) else arr.(i + 1) in
+        let types = match Domain_name.Map.find name names_types with
+          | Some t -> t
+          | None -> Bit_map.empty
+        in
+        let nsec = Nsec.{ next_domain = next; types } in
+        let rrmap = Rr_map.singleton Rr_map.Nsec (nsec_ttl, nsec) in
+        (Domain_name.Map.add name rrmap acc, i + 1)
+      ) (Domain_name.Map.empty, 0) arr
+    |> fst
+
+let sign_zone
+    (zsk : priv)
+    (ksk : priv)
+    ~inception
+    ~expiration
+    (zone_name : [`raw] Domain_name.t)
+    (soa : Soa.t)
+    (zone_entries : Rr_map.t Domain_name.Map.t)
+  : Rr_map.t Domain_name.Map.t =
+  (* Step 1: Add DNSKEY records at zone apex *)
+  let zsk_dnskey = priv_to_dnskey zsk in
+  let ksk_dnskey = priv_to_dnskey
+      ~flags:Dnskey.F.(add `Secure_entry_point (singleton `Zone)) ksk
+  in
+  let dnskey_rrset =
+    (3600l, Rr_map.Dnskey_set.of_list [ zsk_dnskey; ksk_dnskey ])
+  in
+  let zone_with_dnskey =
+    let apex_rrmap = match Domain_name.Map.find zone_name zone_entries with
+      | None -> Rr_map.empty
+      | Some m -> m
+    in
+    Domain_name.Map.add zone_name
+      (Rr_map.add Rr_map.Dnskey dnskey_rrset apex_rrmap) zone_entries
+  in
+  (* Step 2: Generate NSEC chain *)
+  let nsec_records = generate_nsec_chain zone_name zone_with_dnskey in
+  (* Merge NSEC records into zone *)
+  let zone_with_nsec = Domain_name.Map.union (fun _name m1 m2 ->
+      Some (Rr_map.fold (fun (Rr_map.B (k, v)) acc ->
+          Rr_map.add k v acc
+        ) m2 m1)
+    ) zone_with_dnskey nsec_records
+  in
+  (* Step 3: Sign all RRsets *)
+  let rrsig_records = sign_rrsets zsk ~ksk
+      ~signer_name:zone_name ~inception ~expiration (soa, zone_with_nsec)
+  in
+  (* Merge RRSIG records into zone *)
+  Domain_name.Map.union (fun _name m1 m2 ->
+      Some (Rr_map.fold (fun (Rr_map.B (k, v)) acc ->
+          Rr_map.add k v acc
+        ) m2 m1)
+    ) zone_with_nsec rrsig_records
+
 (* used by DS, RFC 4034 section 5.1.4 *)
 let digest algorithm owner dnskey =
   let digest : type a. a Digestif.hash -> (string, _) result = fun h ->
