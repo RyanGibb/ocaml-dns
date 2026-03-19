@@ -61,4 +61,4 @@
   (modules      oserver)
   (libraries    dns dns-server dns-server.zone dns-cli dnssec
                 mirage-crypto-rng.unix mirage-crypto-ec
-                ptime.clock.os))
+                ptime.clock.os threads.posix))

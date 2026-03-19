@@ -51,45 +51,92 @@ let sign_and_build rrs zone_name =
       | Some t -> t
       | None -> now
     in
-    let signed = Dnssec.sign_zone zsk_priv ksk_priv
+    let signed = Dnssec.sign_zone zsk_priv ~ksk:ksk_priv
         ~inception ~expiration zone_raw soa rrs
     in
-    let sign = Dnssec.make_signer ~zsk:zsk_priv ~ksk:ksk_priv ~inception ~expiration in
+    let sign = Dnssec.make_signer ~zsk:zsk_priv ~inception ~expiration () in
     let ksk_dnskey = Dnssec.priv_to_dnskey
         ~flags:Dnskey.F.(add `Secure_entry_point (singleton `Zone)) ksk_priv
     in
     Ok (signed, sign, ksk_dnskey)
 
-let[@ocaml.warning "-21"] serve_udp server port =
-  let fd = Unix.socket Unix.PF_INET Unix.SOCK_DGRAM 0 in
-  Unix.setsockopt fd Unix.SO_REUSEADDR true;
-  Unix.bind fd (Unix.ADDR_INET (Unix.inet_addr_any, port));
+let parse_addr = function
+  | Unix.ADDR_INET (addr, port) ->
+    let ip = match Ipaddr.of_string (Unix.string_of_inet_addr addr) with
+      | Ok ip -> ip
+      | Error _ -> Ipaddr.V4 Ipaddr.V4.localhost
+    in
+    (ip, port)
+  | _ -> (Ipaddr.V4 Ipaddr.V4.localhost, 0)
+
+let now () = Ptime_clock.now ()
+let ts () = Int64.of_float (Unix.gettimeofday () *. 1e9)
+
+let recv_tcp fd =
+  let lenbuf = Bytes.create 2 in
+  really_input fd lenbuf 0 2;
+  let len = Bytes.get_uint16_be lenbuf 0 in
+  let buf = Bytes.create len in
+  really_input fd buf 0 len;
+  Bytes.unsafe_to_string buf
+
+let send_tcp fd data =
+  let len = String.length data in
+  let lenbuf = Bytes.create 2 in
+  Bytes.set_uint16_be lenbuf 0 len;
+  output_bytes fd lenbuf;
+  output_string fd data;
+  flush fd
+
+let handle_tcp_client state sock _addr =
+  let ic = Unix.in_channel_of_descr sock in
+  let oc = Unix.out_channel_of_descr sock in
+  let src_ip, src_port = parse_addr (Unix.getpeername sock) in
+  (try
+     while true do
+       let data = recv_tcp ic in
+       let s, answers, _notify, _n, _key =
+         Dns_server.Primary.handle_buf !state (now ()) (ts ())
+           `Tcp src_ip src_port data
+       in
+       state := s;
+       List.iter (send_tcp oc) answers
+     done
+   with End_of_file | Sys_error _ -> ());
+  (try Unix.close sock with Unix.Unix_error _ -> ())
+
+let[@ocaml.warning "-21"] serve server port =
+  let udp_fd = Unix.socket Unix.PF_INET Unix.SOCK_DGRAM 0 in
+  Unix.setsockopt udp_fd Unix.SO_REUSEADDR true;
+  Unix.bind udp_fd (Unix.ADDR_INET (Unix.inet_addr_any, port));
+  let tcp_fd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Unix.setsockopt tcp_fd Unix.SO_REUSEADDR true;
+  Unix.bind tcp_fd (Unix.ADDR_INET (Unix.inet_addr_any, port));
+  Unix.listen tcp_fd 5;
   let buf = Bytes.create 65535 in
-  Logs.app (fun m -> m "listening on UDP port %d (ctrl-c to stop)" port);
-  let now () = Ptime_clock.now () in
-  let ts () = Int64.of_float (Unix.gettimeofday () *. 1e9) in
+  Logs.app (fun m -> m "listening on UDP+TCP port %d (ctrl-c to stop)" port);
   let state = ref server in
   while true do
-    let n, sender = Unix.recvfrom fd buf 0 (Bytes.length buf) [] in
-    let src_ip, src_port = match sender with
-      | Unix.ADDR_INET (addr, port) ->
-        let ip = match Ipaddr.of_string (Unix.string_of_inet_addr addr) with
-          | Ok ip -> ip
-          | Error _ -> Ipaddr.V4 Ipaddr.V4.localhost
+    let readable, _, _ = Unix.select [udp_fd; tcp_fd] [] [] (-1.0) in
+    List.iter (fun fd ->
+      if fd == udp_fd then begin
+        let n, sender = Unix.recvfrom udp_fd buf 0 (Bytes.length buf) [] in
+        let src_ip, src_port = parse_addr sender in
+        let data = Bytes.sub_string buf 0 n in
+        let s, answers, _notify, _n, _key =
+          Dns_server.Primary.handle_buf !state (now ()) (ts ())
+            `Udp src_ip src_port data
         in
-        (ip, port)
-      | _ -> (Ipaddr.V4 Ipaddr.V4.localhost, 0)
-    in
-    let data = Bytes.sub_string buf 0 n in
-    let s, answers, _notify, _n, _key =
-      Dns_server.Primary.handle_buf !state (now ()) (ts ())
-        `Udp src_ip src_port data
-    in
-    state := s;
-    List.iter (fun answer ->
-        ignore (Unix.sendto fd (Bytes.of_string answer) 0
-                  (String.length answer) [] sender)
-      ) answers
+        state := s;
+        List.iter (fun answer ->
+            ignore (Unix.sendto udp_fd (Bytes.of_string answer) 0
+                      (String.length answer) [] sender)
+          ) answers
+      end else begin
+        let sock, addr = Unix.accept tcp_fd in
+        ignore (Thread.create (handle_tcp_client state sock) addr)
+      end
+    ) readable
   done
 
 let jump () port zonefile dnssec =
@@ -127,7 +174,7 @@ let jump () port zonefile dnssec =
       Dns_server.Primary.create ?sign ~rng:Mirage_crypto_rng.generate trie
     in
     Logs.app (fun m -> m "serving zone %a" Domain_name.pp zone_name);
-    serve_udp server port
+    serve server port
 
 open Cmdliner
 

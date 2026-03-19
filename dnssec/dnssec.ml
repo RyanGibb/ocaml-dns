@@ -182,13 +182,16 @@ let sign_rrsets
           (* At delegation points, only sign DS (not NS or glue) *)
           else if is_delegation && Rr_map.to_int k <> Rr_map.to_int Rr_map.Ds then acc
           else
-            let key, flags =
+            let key_and_flags =
               if Rr_map.to_int k = Rr_map.to_int Rr_map.Dnskey then
                 (match ksk with
-                 | Some ksk -> ksk, Some Dnskey.F.(add `Secure_entry_point (singleton `Zone))
-                 | None -> zsk, None)
-              else zsk, None
+                 | Some ksk -> Some (ksk, Some Dnskey.F.(add `Secure_entry_point (singleton `Zone)))
+                 | None -> None) (* skip DNSKEY: KSK signs it offline *)
+              else Some (zsk, None)
             in
+            match key_and_flags with
+            | None -> acc
+            | Some (key, flags) ->
             match sign ?flags key ~signer_name ~inception ~expiration name k v with
             | Error (`Msg msg) ->
               Log.warn (fun m -> m "signing %a %d failed: %s"
@@ -278,28 +281,32 @@ let generate_nsec_chain
 
 let sign_zone
     (zsk : priv)
-    (ksk : priv)
+    ?ksk
     ~inception
     ~expiration
     (zone_name : [`raw] Domain_name.t)
     (soa : Soa.t)
     (zone_entries : Rr_map.t Domain_name.Map.t)
   : Rr_map.t Domain_name.Map.t =
-  (* Step 1: Add DNSKEY records at zone apex *)
-  let zsk_dnskey = priv_to_dnskey zsk in
-  let ksk_dnskey = priv_to_dnskey
-      ~flags:Dnskey.F.(add `Secure_entry_point (singleton `Zone)) ksk
-  in
-  let dnskey_rrset =
-    (3600l, Rr_map.Dnskey_set.of_list [ zsk_dnskey; ksk_dnskey ])
-  in
-  let zone_with_dnskey =
-    let apex_rrmap = match Domain_name.Map.find zone_name zone_entries with
-      | None -> Rr_map.empty
-      | Some m -> m
-    in
-    Domain_name.Map.add zone_name
-      (Rr_map.add Rr_map.Dnskey dnskey_rrset apex_rrmap) zone_entries
+  (* Step 1: Add DNSKEY records at zone apex (or keep existing if no KSK) *)
+  let zone_with_dnskey = match ksk with
+    | Some ksk_priv ->
+      let zsk_dnskey = priv_to_dnskey zsk in
+      let ksk_dnskey = priv_to_dnskey
+          ~flags:Dnskey.F.(add `Secure_entry_point (singleton `Zone)) ksk_priv
+      in
+      let dnskey_rrset =
+        (3600l, Rr_map.Dnskey_set.of_list [ zsk_dnskey; ksk_dnskey ])
+      in
+      let apex_rrmap = match Domain_name.Map.find zone_name zone_entries with
+        | None -> Rr_map.empty
+        | Some m -> m
+      in
+      Domain_name.Map.add zone_name
+        (Rr_map.add Rr_map.Dnskey dnskey_rrset apex_rrmap) zone_entries
+    | None ->
+      (* Re-signing: DNSKEY records already in zone_entries *)
+      zone_entries
   in
   (* Step 2: Generate NSEC chain *)
   let nsec_records = generate_nsec_chain zone_name zone_with_dnskey in
@@ -311,19 +318,24 @@ let sign_zone
     ) zone_with_dnskey nsec_records
   in
   (* Step 3: Sign all RRsets *)
-  let rrsig_records = sign_rrsets zsk ~ksk
+  let rrsig_records = sign_rrsets zsk ?ksk
       ~signer_name:zone_name ~inception ~expiration (soa, zone_with_nsec)
   in
-  (* Merge RRSIG records into zone *)
+  (* Merge RRSIG records into zone, unioning RRSIG sets to preserve
+     existing DNSKEY RRSIGs when re-signing with ZSK only *)
   Domain_name.Map.union (fun _name m1 m2 ->
-      Some (Rr_map.fold (fun (Rr_map.B (k, v)) acc ->
-          Rr_map.add k v acc
-        ) m2 m1)
+      match Rr_map.find Rr_map.Rrsig m1, Rr_map.find Rr_map.Rrsig m2 with
+      | Some (ttl, existing), Some (_, new_set) ->
+        Some (Rr_map.add Rr_map.Rrsig
+          (ttl, Rr_map.Rrsig_set.union existing new_set) m1)
+      | None, Some rs ->
+        Some (Rr_map.add Rr_map.Rrsig rs m1)
+      | _, None -> Some m1
     ) zone_with_nsec rrsig_records
 
-let make_signer ~zsk ~ksk ~inception ~expiration =
+let make_signer ~zsk ?ksk ~inception ~expiration () =
   fun zone_name soa entries ->
-    sign_zone zsk ksk ~inception ~expiration zone_name soa entries
+    sign_zone zsk ?ksk ~inception ~expiration zone_name soa entries
 
 (* used by DS, RFC 4034 section 5.1.4 *)
 let digest algorithm owner dnskey =

@@ -882,9 +882,23 @@ let resign_zones sign_fn trie zones =
       match Dns_trie.entries zone_name trie with
       | Error _ -> trie
       | Ok (_soa, entries) ->
-        (* Strip DNSSEC records that will be regenerated *)
-        let stripped = Domain_name.Map.map (fun rrmap ->
-            Rr_map.(remove Rrsig (remove Nsec (remove Dnskey rrmap)))
+        (* Strip DNSSEC records that will be regenerated, but preserve
+           DNSKEY and its RRSIG at the apex (KSK signs DNSKEY offline) *)
+        let stripped = Domain_name.Map.mapi (fun name rrmap ->
+            let rrmap = Rr_map.remove Nsec rrmap in
+            if Domain_name.equal name zone_name then
+              let dnskey_type = Rr_map.to_int Rr_map.Dnskey in
+              match Rr_map.find Rr_map.Rrsig rrmap with
+              | None -> Rr_map.remove Rrsig rrmap
+              | Some (ttl, rrsigs) ->
+                let kept = Rr_map.Rrsig_set.filter
+                    (fun r -> r.Rrsig.type_covered = dnskey_type) rrsigs
+                in
+                let rrmap = Rr_map.remove Rrsig rrmap in
+                if Rr_map.Rrsig_set.is_empty kept then rrmap
+                else Rr_map.add Rr_map.Rrsig (ttl, kept) rrmap
+            else
+              Rr_map.(remove Rrsig (remove Dnskey rrmap))
           ) entries
         in
         (* Re-add SOA at apex (entries strips it out) so sign_fn can sign it *)

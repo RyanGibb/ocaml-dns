@@ -648,7 +648,7 @@ let test_sign_zone_complete () =
   let zsk = gen_ed25519 () in
   let ksk = gen_ed25519 () in
   let (soa, zone_entries) = make_zone () in
-  let signed = Dnssec.sign_zone zsk ksk
+  let signed = Dnssec.sign_zone zsk ~ksk
       ~inception ~expiration example_zone soa zone_entries
   in
   (* Every name should have RRSIG *)
@@ -670,7 +670,7 @@ let test_sign_zone_dnskey_has_both_keys () =
   let zsk = gen_ed25519 () in
   let ksk = gen_ed25519 () in
   let (soa, zone_entries) = make_zone () in
-  let signed = Dnssec.sign_zone zsk ksk
+  let signed = Dnssec.sign_zone zsk ~ksk
       ~inception ~expiration example_zone soa zone_entries
   in
   match Domain_name.Map.find example_zone signed with
@@ -693,7 +693,7 @@ let test_sign_zone_nsec_chain_complete () =
   let zsk = gen_ed25519 () in
   let ksk = gen_ed25519 () in
   let (soa, zone_entries) = make_zone () in
-  let signed = Dnssec.sign_zone zsk ksk
+  let signed = Dnssec.sign_zone zsk ~ksk
       ~inception ~expiration example_zone soa zone_entries
   in
   (* Every name should have NSEC *)
@@ -712,7 +712,7 @@ let test_sign_zone_all_rrsigs_verify () =
   in
   let ksk_tag = Dnskey.key_tag ksk_dk in
   let (soa, zone_entries) = make_zone () in
-  let signed = Dnssec.sign_zone zsk ksk
+  let signed = Dnssec.sign_zone zsk ~ksk
       ~inception ~expiration example_zone soa zone_entries
   in
   Domain_name.Map.iter (fun name rrmap ->
@@ -794,7 +794,7 @@ let make_signed_trie () =
   let zsk = gen_ed25519 () in
   let ksk = gen_ed25519 () in
   let (soa, zone_entries) = make_zone () in
-  let signed = Dnssec.sign_zone zsk ksk
+  let signed = Dnssec.sign_zone zsk ~ksk
       ~inception ~expiration example_zone soa zone_entries
   in
   let trie = Dns_trie.insert_map signed Dns_trie.empty in
@@ -974,11 +974,12 @@ let test_update_re_signs_zone () =
   let zsk = gen_ed25519 () in
   let ksk = gen_ed25519 () in
   let (soa, zone_entries) = make_zone () in
-  let signed = Dnssec.sign_zone zsk ksk
+  let signed = Dnssec.sign_zone zsk ~ksk
       ~inception ~expiration example_zone soa zone_entries
   in
   let trie = Dns_trie.insert_map signed Dns_trie.empty in
-  let sign = Dnssec.make_signer ~zsk ~ksk ~inception ~expiration in
+  (* Re-signing uses ZSK only (KSK is offline) *)
+  let sign = Dnssec.make_signer ~zsk ~inception ~expiration () in
   let server = Dns_server.create ~sign trie Mirage_crypto_rng.generate in
   (* Apply update: add a new A record for new.example.com *)
   let new_name = Domain_name.host_exn (dn "new.example.com") in
@@ -1019,11 +1020,12 @@ let test_update_soa_rrsig_refreshed () =
   let zsk = gen_ed25519 () in
   let ksk = gen_ed25519 () in
   let (soa, zone_entries) = make_zone () in
-  let signed = Dnssec.sign_zone zsk ksk
+  let signed = Dnssec.sign_zone zsk ~ksk
       ~inception ~expiration example_zone soa zone_entries
   in
   let trie = Dns_trie.insert_map signed Dns_trie.empty in
-  let sign = Dnssec.make_signer ~zsk ~ksk ~inception ~expiration in
+  (* Re-signing uses ZSK only (KSK is offline) *)
+  let sign = Dnssec.make_signer ~zsk ~inception ~expiration () in
   let server = Dns_server.create ~sign trie Mirage_crypto_rng.generate in
   (* Apply update: add a TXT record *)
   let update =
@@ -1059,7 +1061,7 @@ let test_update_without_sign_no_rrsig () =
   let zsk = gen_ed25519 () in
   let ksk = gen_ed25519 () in
   let (soa, zone_entries) = make_zone () in
-  let signed = Dnssec.sign_zone zsk ksk
+  let signed = Dnssec.sign_zone zsk ~ksk
       ~inception ~expiration example_zone soa zone_entries
   in
   let trie = Dns_trie.insert_map signed Dns_trie.empty in
@@ -1084,10 +1086,55 @@ let test_update_without_sign_no_rrsig () =
      | Error _ -> () (* expected: no RRSIG *)
      | Ok _ -> Alcotest.fail "unexpected RRSIG without sign callback")
 
+let test_update_preserves_dnskey_rrsig () =
+  let zsk = gen_ed25519 () in
+  let ksk = gen_ed25519 () in
+  let ksk_dnskey = Dnssec.priv_to_dnskey
+      ~flags:Dnskey.F.(add `Secure_entry_point (singleton `Zone)) ksk in
+  let ksk_key_tag = Dnskey.key_tag ksk_dnskey in
+  let (soa, zone_entries) = make_zone () in
+  let signed = Dnssec.sign_zone zsk ~ksk
+      ~inception ~expiration example_zone soa zone_entries
+  in
+  let trie = Dns_trie.insert_map signed Dns_trie.empty in
+  (* Re-signing with ZSK only — KSK is offline *)
+  let sign = Dnssec.make_signer ~zsk ~inception ~expiration () in
+  let server = Dns_server.create ~sign trie Mirage_crypto_rng.generate in
+  let update =
+    (Domain_name.Map.empty,
+     Domain_name.Map.singleton example_zone
+       [ Packet.Update.Add Rr_map.(B (Txt,
+           (300l, Txt_set.singleton "offline-ksk-test"))) ])
+  in
+  match Dns_server.handle_update server `Tcp update_key
+          (example_zone, `K (Rr_map.K Rr_map.Soa)) update with
+  | Error rcode -> Alcotest.failf "update failed: %a" Rcode.pp rcode
+  | Ok (new_trie, _zones) ->
+    (* DNSKEY RRSIG must still exist and be signed by KSK key tag *)
+    (match Dns_trie.lookup example_zone Rr_map.Rrsig new_trie with
+     | Error _ -> Alcotest.fail "no RRSIG at apex after update"
+     | Ok (_ttl, rrsigs) ->
+       let dk_rrsigs = Rr_map.Rrsig_set.filter
+           (fun rr -> rr.Rrsig.type_covered = Rr_map.to_int Rr_map.Dnskey) rrsigs
+       in
+       Alcotest.(check bool) "DNSKEY RRSIG preserved" true
+         (not (Rr_map.Rrsig_set.is_empty dk_rrsigs));
+       Rr_map.Rrsig_set.iter (fun rrsig ->
+           Alcotest.(check int) "DNSKEY RRSIG signed by KSK"
+             ksk_key_tag rrsig.Rrsig.key_tag
+         ) dk_rrsigs);
+    (* DNSKEY records must still exist *)
+    (match Dns_trie.lookup example_zone Rr_map.Dnskey new_trie with
+     | Error _ -> Alcotest.fail "DNSKEY records lost after update"
+     | Ok (_ttl, dnskeys) ->
+       Alcotest.(check int) "still 2 DNSKEY records" 2
+         (Rr_map.Dnskey_set.cardinal dnskeys))
+
 let resign_tests = [
   "update re-signs zone", `Quick, test_update_re_signs_zone;
   "update refreshes SOA RRSIG", `Quick, test_update_soa_rrsig_refreshed;
   "update without sign has no RRSIG", `Quick, test_update_without_sign_no_rrsig;
+  "update preserves DNSKEY RRSIG (offline KSK)", `Quick, test_update_preserves_dnskey_rrsig;
 ]
 
 let () =
